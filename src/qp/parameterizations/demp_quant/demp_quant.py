@@ -12,7 +12,7 @@ from scipy.stats import rv_continuous
 from typing import Mapping, Optional
 from numpy.typing import ArrayLike
 
-from .demp_quant_utils import NQ, KNOT_Y, decode_locs, encode_locs, build_knots, pchip_slopes
+from .demp_quant_utils import NQ, KNOT_Y, decode_locs, encode_locs, build_knots, pchip_slopes, validate_locs
 from ..base import Pdf_rows_gen
 from ...core.factory import add_class
 from ...core.ensemble import Ensemble
@@ -44,13 +44,28 @@ class demp_quant_gen(Pdf_rows_gen):
     :meth:`create_ensemble_from_codes` rather than constructing directly.
 
     The PCHIP knots and slopes are built lazily on first CDF/PDF/PPF evaluation
-    and cached for the lifetime of the object.
+    and cached for the lifetime of the object; ``locs`` is therefore stored as a
+    read-only copy, so the cache cannot go out of date.
+
+    The inputs are checked on construction (:func:`validate_locs`): a ValueError
+    is raised for an invalid redshift range, a wrong number of quantiles, an empty
+    array, non-finite or decreasing quantiles.  Repeated quantiles are valid.
+
+    Evaluation works on blocks of at most ``eval_chunk`` (PDF, x) pairs, so the
+    temporary per-point copies of the knots (~0.6 kB per pair) stay below ~150 MB
+    for any catalogue size and evaluation grid.  The PPF iterates until every
+    point has converged to ``ppf_rtol`` (relative to max(1, |z|)), with
+    ``ppf_maxiter`` as a safety limit.
     """
 
     name = "demp_quant"
     version = 0
 
     _support_mask = rv_continuous._support_mask
+
+    eval_chunk = 2**18  # (PDF, x) pairs evaluated per block
+    ppf_rtol = 4.0 * np.finfo(np.float64).eps  # PPF convergence: |step| <= ppf_rtol * max(1, |z|)
+    ppf_maxiter = 100  # safety limit; bisection alone reaches ppf_rtol on [zlo, zhi] in < 60 steps
 
     def __init__(
         self,
@@ -65,9 +80,13 @@ class demp_quant_gen(Pdf_rows_gen):
         raw = np.asarray(locs)
         if raw.dtype.kind in ("u", "i") and raw.dtype.itemsize == 2:
             # int16/uint16 codes from file → decode to float64 locs
-            self._locs = reshape_to_pdf_size(decode_locs(raw, self._zlo, self._zhi), -1)
+            locs = decode_locs(raw, self._zlo, self._zhi)
         else:
-            self._locs = reshape_to_pdf_size(np.asarray(raw, np.float64), -1)
+            locs = np.array(raw, np.float64)  # own copy: the caller's array stays writeable
+        locs = reshape_to_pdf_size(locs, -1) if locs.ndim > 0 else locs
+        validate_locs(locs, self._zlo, self._zhi)
+        locs.flags.writeable = False  # the cached knots and slopes depend on it
+        self._locs = locs
 
         self._xmin = float(np.min(self._locs))
         self._xmax = float(np.max(self._locs))
@@ -218,9 +237,10 @@ class demp_quant_gen(Pdf_rows_gen):
 
         Each p value is bracketed within its PCHIP segment (where the CDF is
         guaranteed to be monotone).  Newton's method is used when the PDF is
-        large enough and the step stays inside the bracket; otherwise the
-        bracket midpoint is used (bisection fallback).  50 iterations give
-        full double precision even in flat tails where Newton stalls.
+        positive and the step stays inside the bracket; otherwise the
+        bracket midpoint is used (bisection fallback, for flat tails where
+        Newton stalls).  Each point iterates until its step is at most
+        ``ppf_rtol * max(1, |z|)``; ``ppf_maxiter`` is only a safety limit.
 
         At exactly the 30 stored quantile levels the initial linear estimate
         already lands on the knot, dz = 0, and the bracket check keeps z
@@ -245,20 +265,29 @@ class demp_quant_gen(Pdf_rows_gen):
         t = np.where(dy > 0.0, (p_flat - y0) / dy, 0.5)
         z = z_lo + t * (z_hi - z_lo)
 
-        for _ in range(50):
-            cdf_z = self._eval_cdf(z, row_flat)
-            pdf_z = self._eval_pdf(z, row_flat)
-            dz = np.where(pdf_z > 1e-12, (cdf_z - p_flat) / pdf_z, 0.0)
-            z_newton = z - dz
+        act = np.arange(len(z))  # points not yet converged
+        for _ in range(self.ppf_maxiter):
+            za, pa, ra = z[act], p_flat[act], row_flat[act]
+            cdf_z = self._eval_cdf(za, ra)
+            pdf_z = self._eval_pdf(za, ra)
+            # Newton step only where pdf > 0 (no division by zero)
+            with np.errstate(over="ignore"):
+                dz = np.divide(cdf_z - pa, pdf_z, out=np.zeros_like(za), where=pdf_z > 0.0)
+            z_newton = za - dz
             # Tighten bracket around the current point
-            above = cdf_z > p_flat
-            z_lo = np.where(above, z_lo, z)
-            z_hi = np.where(above, z, z_hi)
-            # Accept Newton step when pdf is large and step stays in bracket
+            above = cdf_z > pa
+            lo = np.where(above, z_lo[act], za)
+            hi = np.where(above, za, z_hi[act])
+            # Accept Newton step when pdf > 0 and step stays in bracket
             # (>= / <= so a zero step at a knot boundary is accepted as-is);
             # fall back to bisection midpoint for flat tails or overshoot.
-            use_newton = (pdf_z > 1e-12) & (z_newton >= z_lo) & (z_newton <= z_hi)
-            z = np.where(use_newton, z_newton, 0.5 * (z_lo + z_hi))
+            use_newton = (pdf_z > 0.0) & (z_newton >= lo) & (z_newton <= hi)
+            z_new = np.where(use_newton, z_newton, 0.5 * (lo + hi))
+            z[act], z_lo[act], z_hi[act] = z_new, lo, hi
+            done = np.abs(z_new - za) <= self.ppf_rtol * np.maximum(1.0, np.abs(za))
+            act = act[~done]
+            if act.size == 0:
+                break
 
         return z
 
@@ -266,20 +295,26 @@ class demp_quant_gen(Pdf_rows_gen):
     # scipy rv_continuous overrides
     # ------------------------------------------------------------------
 
-    def _pdf(self, x, row):
+    def _chunked(self, func, x, row):
+        """Apply ``func(x_flat, row_flat)`` block by block (``eval_chunk`` pairs)."""
         x_flat = np.asarray(x, dtype=np.float64).ravel()
         row_flat = np.asarray(row, dtype=np.int64).ravel()
-        return self._eval_pdf(x_flat, row_flat).ravel()
+        if row_flat.shape != x_flat.shape:
+            x_flat, row_flat = np.broadcast_arrays(x_flat, row_flat)  # views, no copies
+        out = np.empty(x_flat.shape, np.float64)
+        for s in range(0, x_flat.size, self.eval_chunk):
+            sl = slice(s, s + self.eval_chunk)
+            out[sl] = func(x_flat[sl], row_flat[sl])
+        return out
+
+    def _pdf(self, x, row):
+        return self._chunked(self._eval_pdf, x, row)
 
     def _cdf(self, x, row):
-        x_flat = np.asarray(x, dtype=np.float64).ravel()
-        row_flat = np.asarray(row, dtype=np.int64).ravel()
-        return self._eval_cdf(x_flat, row_flat).ravel()
+        return self._chunked(self._eval_cdf, x, row)
 
     def _ppf(self, p, row):
-        p_flat = np.asarray(p, dtype=np.float64).ravel()
-        row_flat = np.asarray(row, dtype=np.int64).ravel()
-        return self._eval_ppf(p_flat, row_flat).ravel()
+        return self._chunked(self._eval_ppf, p, row)
 
     def _updated_ctor_param(self):
         dct = super()._updated_ctor_param()

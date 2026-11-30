@@ -351,3 +351,147 @@ def test_demp_matches_reference():
             probs, ref_pdf, atol=1e-6,
             err_msg=f"ID {ref_id}: qp CDF-diff differs from reference",
         )
+
+
+# ------------------------------------------------------------------
+# Input validation
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "zlo, zhi",
+    [(1.0, 1.0), (2.0, 1.0), (np.nan, 6.0), (0.0, np.inf)],
+)
+def test_invalid_range(zlo, zhi):
+    with pytest.raises(ValueError, match="redshift range"):
+        qp.demp_quant.create_ensemble(LOCS, zlo=zlo, zhi=zhi)
+
+
+def test_invalid_number_of_quantiles():
+    with pytest.raises(ValueError, match="quantiles per PDF"):
+        qp.demp_quant.create_ensemble(LOCS[:, :-1], zlo=ZLO, zhi=ZHI)
+
+
+def test_empty_locs():
+    with pytest.raises(ValueError, match="empty"):
+        qp.demp_quant.create_ensemble(np.empty((0, NQ)), zlo=ZLO, zhi=ZHI)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_non_finite_locs(bad):
+    locs = LOCS.copy()
+    locs[3, 7] = bad
+    with pytest.raises(ValueError, match="non-finite.*first row 3"):
+        qp.demp_quant.create_ensemble(locs, zlo=ZLO, zhi=ZHI)
+
+
+def test_non_monotonic_locs():
+    locs = LOCS.copy()
+    locs[5, [10, 11]] = locs[5, [11, 10]]
+    with pytest.raises(ValueError, match="decrease.*first row 5"):
+        qp.demp_quant.create_ensemble(locs, zlo=ZLO, zhi=ZHI)
+
+
+def test_locs_read_only():
+    """locs is a read-only copy: the cached knots cannot go stale, the caller's array stays writeable."""
+    locs = LOCS.copy()
+    ens = qp.demp_quant.create_ensemble(locs, zlo=ZLO, zhi=ZHI)
+    cdf0 = ens.cdf(np.linspace(0.0, 3.5, 50))
+    with pytest.raises(ValueError):
+        ens.dist.locs[0, 0] = 2.0
+    locs[:] = 1.0
+    np.testing.assert_array_equal(ens.cdf(np.linspace(0.0, 3.5, 50)), cdf0)
+
+
+# ------------------------------------------------------------------
+# Pathological PDFs: normalization and CDF / PPF consistency
+# ------------------------------------------------------------------
+
+
+def _pathological_locs():
+    """Rows: repeated quantiles, all identical, extremely narrow, at the range edges."""
+    rows = []
+    q = np.sort(rng.uniform(0.5, 2.0, NQ))
+    q[5:9] = q[5]  # a run of repeated quantiles
+    q[20:22] = q[20]  # a repeated pair
+    rows.append(q)
+    rows.append(np.full(NQ, 1.234))  # all quantiles identical (delta-like PDF)
+    rows.append(0.8 + np.arange(NQ) * 1e-6)  # extremely narrow, below one uint16 step
+    rows.append(np.full(NQ, ZLO))  # all at the lower edge
+    rows.append(np.full(NQ, ZHI))  # all at the upper edge
+    rows.append(np.concatenate([np.full(3, ZLO), np.linspace(ZLO, 1.0, NQ - 3)]))  # first quantiles at zlo
+    rows.append(np.concatenate([np.linspace(4.0, ZHI, NQ - 3), np.full(3, ZHI)]))  # last quantiles at zhi
+    rows.append(np.linspace(ZLO, ZHI, NQ))  # spanning the full range
+    return np.array(rows)
+
+
+PATHO = _pathological_locs()
+
+
+@pytest.fixture(params=["locs", "codes"])
+def patho_ensemble(request):
+    if request.param == "locs":
+        return qp.demp_quant.create_ensemble(PATHO, zlo=ZLO, zhi=ZHI)
+    return qp.demp_quant.create_ensemble_from_codes(encode_locs(PATHO, ZLO, ZHI), ZLO, ZHI)
+
+
+def test_pathological_knots(patho_ensemble):
+    """Knots strictly increasing; the per-index offset moves the last knot at most 3.1e-6 beyond zhi."""
+    from qp.parameterizations.demp_quant.demp_quant_utils import KNOT_EPS
+
+    dist = patho_ensemble.dist
+    dist._ensure_knots()
+    assert np.all(np.diff(dist._knot_x, axis=1) > 0)
+    assert dist._knot_x[:, 0].min() >= ZLO
+    assert dist._knot_x[:, -1].max() <= ZHI + KNOT_EPS * (NQ + 1) + 1e-12
+    assert np.all(np.isfinite(dist._knot_d)) and np.all(dist._knot_d >= 0)
+
+
+def test_pathological_normalization(patho_ensemble):
+    """The PDF integrates to 1: Simpson's rule is exact for the quadratic PCHIP PDF on each segment."""
+    dist = patho_ensemble.dist
+    dist._ensure_knots()
+    for i in range(patho_ensemble.npdf):
+        kx = dist._knot_x[i]
+        x0, x1 = kx[:-1], kx[1:]
+        # evaluate strictly inside each segment so that no point falls on a knot
+        h = x1 - x0
+        xs = np.stack([x0 + 1e-9 * h, 0.5 * (x0 + x1), x1 - 1e-9 * h], axis=1)
+        f = patho_ensemble[i].pdf(xs.ravel()).reshape(xs.shape)
+        integral = np.sum(h / 6.0 * (f[:, 0] + 4.0 * f[:, 1] + f[:, 2]))
+        np.testing.assert_allclose(integral, 1.0, atol=1e-8, err_msg=f"row {i}")
+        cdf_ends = patho_ensemble[i].cdf(np.array([kx[0], kx[-1]])).ravel()
+        np.testing.assert_array_equal(cdf_ends, [0.0, 1.0])
+
+
+def test_pathological_cdf_ppf_consistency(patho_ensemble):
+    """cdf(ppf(p)) = p, the PPF is monotone and the stored quantiles are recovered at their levels."""
+    p = np.concatenate([[1e-10, 1e-6], np.linspace(0.001, 0.999, 41), [1 - 1e-6], LEVELS])
+    p.sort()
+    for i in range(patho_ensemble.npdf):
+        z = patho_ensemble[i].ppf(p).ravel()
+        assert np.all(np.isfinite(z)), f"row {i}"
+        assert np.all(np.diff(z) >= 0), f"PPF not monotone for row {i}"
+        np.testing.assert_allclose(patho_ensemble[i].cdf(z).ravel(), p, atol=1e-10, err_msg=f"row {i}")
+    patho_ensemble.dist._ensure_knots()
+    zq = patho_ensemble.ppf(LEVELS)
+    np.testing.assert_allclose(zq, patho_ensemble.dist._knot_x[:, 1:-1], atol=1e-12)
+
+
+# ------------------------------------------------------------------
+# Block-wise evaluation
+# ------------------------------------------------------------------
+
+
+def test_chunked_evaluation_identical(ensemble):
+    """Evaluating in small blocks gives the same values as in one block."""
+    z = np.linspace(-0.01, 3.5, 301)
+    p = np.linspace(0.001, 0.999, 77)
+    ref = ensemble.pdf(z), ensemble.cdf(z), ensemble.ppf(p)
+    ensemble.dist.eval_chunk = 37
+    try:
+        out = ensemble.pdf(z), ensemble.cdf(z), ensemble.ppf(p)
+    finally:
+        del ensemble.dist.eval_chunk
+    for a, b in zip(ref, out):
+        np.testing.assert_array_equal(a, b)

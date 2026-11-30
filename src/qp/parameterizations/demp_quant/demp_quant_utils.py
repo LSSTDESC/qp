@@ -19,6 +19,41 @@ LEGACY_FORMAT = "QUANT30G16"  # redshift range fixed to LEGACY_RANGE
 FORMAT = "QUANT30G16R"  # redshift range in the header keywords QZLO, QZHI
 LEGACY_RANGE = (-0.005, 6.005)
 
+# Numerical settings of the knot construction.  Both values are those of the DEmP
+# reference decoder that produced and validated the DEmP catalogues, so that this
+# parameterization reproduces its CDFs bit for bit; changing them changes every PDF.
+TAIL_MIN_STEP = 1e-4  # minimum width of the outermost quantile segment used for the tail extension
+KNOT_EPS = 1e-7  # offset added per knot index to make equal quantiles strictly increasing
+
+
+def validate_locs(locs, zlo, zhi):
+    """Check quantile z-positions and the redshift range; raise ValueError if invalid.
+
+    Accepted: any number of PDFs (at least one) with ``NQ`` finite, non-decreasing
+    quantiles each.  Repeated or identical quantiles (very narrow PDFs) are valid and
+    handled by :func:`build_knots`; quantiles outside [zlo, zhi] are valid and clipped
+    there, as in the DEmP reference decoder.
+
+    Parameters
+    ----------
+    locs : ndarray, shape (N, 30), float64
+        Quantile z-positions.
+    zlo, zhi : float
+        Redshift range outer edges.
+    """
+    if not (np.isfinite(zlo) and np.isfinite(zhi) and zlo < zhi):
+        raise ValueError(f"invalid redshift range: zlo = {zlo}, zhi = {zhi} (need finite zlo < zhi)")
+    if locs.ndim != 2 or locs.shape[1] != NQ:
+        raise ValueError(f"locs must have {NQ} quantiles per PDF, got shape {locs.shape}")
+    if locs.shape[0] == 0:
+        raise ValueError("locs is empty")
+    bad = ~np.isfinite(locs).all(axis=1)
+    if bad.any():
+        raise ValueError(f"locs has non-finite values in {bad.sum()} PDF(s), first row {np.argmax(bad)}")
+    bad = (np.diff(locs, axis=1) < 0).any(axis=1)
+    if bad.any():
+        raise ValueError(f"locs decrease in {bad.sum()} PDF(s), first row {np.argmax(bad)}; quantiles must be non-decreasing")
+
 
 def file_range(header):
     """Return the redshift range (zlo, zhi) of a DEmP quantile file.
@@ -98,6 +133,16 @@ def build_knots(locs, zlo, zhi):
     respectively (clipped to [zlo, zhi]), then enforces strict monotonicity
     by accumulating maxima and adding a small offset.
 
+    The tail extension uses an outermost segment of at least ``TAIL_MIN_STEP``
+    so that a PDF whose first (last) two quantiles coincide still gets a tail
+    of finite width.  The offset ``KNOT_EPS * j`` is added to knot j of every
+    PDF, also when the knots are already strictly increasing: it keeps every
+    PCHIP segment of non-zero width for repeated quantiles, and applying it to
+    all rows keeps the result identical to the DEmP reference decoder.  The
+    largest offset, ``KNOT_EPS * (NQ + 1)`` = 3.1e-6, is 1/30 of one uint16
+    code step over 0 < z < 6 (9.2e-5); the last knot can therefore lie up to
+    3.1e-6 beyond zhi, which moves no probability measurably.
+
     Parameters
     ----------
     locs : array_like, shape (N, 30), float64
@@ -115,16 +160,16 @@ def build_knots(locs, zlo, zhi):
     # Extrapolate first segment to CDF = 0
     a = np.maximum(
         zlo,
-        q[:, 0] - np.maximum(q[:, 1] - q[:, 0], 1e-4) * L[0] / (L[1] - L[0]),
+        q[:, 0] - np.maximum(q[:, 1] - q[:, 0], TAIL_MIN_STEP) * L[0] / (L[1] - L[0]),
     )
     # Extrapolate last segment to CDF = 1
     b = np.minimum(
         zhi,
-        q[:, -1] + np.maximum(q[:, -1] - q[:, -2], 1e-4) * (1.0 - L[-1]) / (L[-1] - L[-2]),
+        q[:, -1] + np.maximum(q[:, -1] - q[:, -2], TAIL_MIN_STEP) * (1.0 - L[-1]) / (L[-1] - L[-2]),
     )
     x = np.concatenate([a[:, None], q, b[:, None]], axis=1)  # (N, 32)
     # Enforce strictly increasing knots (handles equal quantiles from narrow PDFs)
-    x = np.maximum.accumulate(x, axis=1) + np.arange(NQ + 2) * 1e-7
+    x = np.maximum.accumulate(x, axis=1) + np.arange(NQ + 2) * KNOT_EPS
     return x
 
 
