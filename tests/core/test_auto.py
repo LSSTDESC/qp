@@ -26,6 +26,15 @@ class PDFTestCase(unittest.TestCase):
     @classmethod
     def auto_add_class(cls, test_class, test_data, ens_list):
         """Add tests as member functions to a class"""
+
+        def _wrap(func):
+            # In Python 3.14+, partial implements __get__ and binds self when
+            # accessed on an instance. Wrapping in a plain def avoids that and
+            # gives pytest an inspectable __code__ attribute.
+            def test_method(self):
+                return func()
+            return test_method
+
         for key, val in test_data.items():
             test_pdf = val.pop("test_pdf", True)
             if test_pdf:
@@ -36,11 +45,11 @@ class PDFTestCase(unittest.TestCase):
                 the_pdf_func = partial(
                     test_funcs.run_pdf_func_tests, test_class, val, **kw_test_pdf
                 )
-                setattr(cls, "test_pdf_%s" % key, the_pdf_func)
+                setattr(cls, "test_pdf_%s" % key, _wrap(the_pdf_func))
             test_persist = val.pop("test_persist", True)
             if test_persist:
                 the_persist_func = partial(test_funcs.run_persist_func_tests, val)
-                setattr(cls, "test_persist_%s" % key, the_persist_func)
+                setattr(cls, "test_persist_%s" % key, _wrap(the_persist_func))
             test_convert = val.pop("test_convert", True)
             if "convert_data" not in val:
                 test_convert = False
@@ -57,14 +66,14 @@ class PDFTestCase(unittest.TestCase):
                         test_data=val,
                         **kw_test_convert,
                     )
-                    setattr(cls, "test_convert_%s_%i" % (key, i), the_convert_func)
+                    setattr(cls, "test_convert_%s_%i" % (key, i), _wrap(the_convert_func))
             test_plot = val.pop("test_plot", True)
             if test_plot:
                 kw_test_plot = dict(do_samples=val.pop("do_samples", False))
                 the_plot_func = partial(
                     test_funcs.run_plotting_func_tests, val, **kw_test_plot
                 )
-                setattr(cls, "test_plotting_%s" % key, the_plot_func)
+                setattr(cls, "test_plotting_%s" % key, _wrap(the_plot_func))
 
     @classmethod
     def auto_add(cls, class_list, ens_orig):
